@@ -1,156 +1,122 @@
 "use server";
 
+import OpenAI from "openai";
 import { db } from "@/lib/prisma";
-import { auth } from "@clerk/nextjs/server";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { currentUser } from "@clerk/nextjs/server";
+import { revalidatePath } from "next/cache";
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
 
-export async function generateQuiz() {
-  const { userId } = await auth();
-  if (!userId) throw new Error("Unauthorized");
+/* -------------------- QUIZ GENERATION -------------------- */
+export async function generateQuiz({ role }) {
+  const response = await openai.chat.completions.create({
+    model: "gpt-4o-mini",
+    messages: [
+      {
+        role: "system",
+        content: `
+You are an expert technical interviewer.
 
-  const user = await db.user.findUnique({
-    where: { clerkUserId: userId },
-    select: {
-      industry: true,
-      skills: true,
-    },
+Generate EXACTLY 10 role-based MCQs for the role: "${role}"
+
+Return ONLY a JSON array:
+[
+  {
+    "question": "string",
+    "options": ["A", "B", "C", "D"],
+    "correctOptionIndex": 0,
+    "explanation": "string"
+  }
+]
+
+Rules:
+- Exactly 4 options
+- correctOptionIndex must be 0–3
+- NO markdown, NO extra text
+        `,
+      },
+    ],
+    temperature: 0.3,
   });
 
-  if (!user) throw new Error("User not found");
+  const data = JSON.parse(response.choices[0].message.content);
 
-  const prompt = `
-    Generate 10 technical interview questions for a ${
-      user.industry
-    } professional${
-    user.skills?.length ? ` with expertise in ${user.skills.join(", ")}` : ""
-  }.
-    
-    Each question should be multiple choice with 4 options.
-    
-    Return the response in this JSON format only, no additional text:
-    {
-      "questions": [
-        {
-          "question": "string",
-          "options": ["string", "string", "string", "string"],
-          "correctAnswer": "string",
-          "explanation": "string"
-        }
-      ]
-    }
-  `;
-
-  try {
-    const result = await model.generateContent(prompt);
-    const response = result.response;
-    const text = response.text();
-    const cleanedText = text.replace(/```(?:json)?\n?/g, "").trim();
-    const quiz = JSON.parse(cleanedText);
-
-    return quiz.questions;
-  } catch (error) {
-    console.error("Error generating quiz:", error);
-    throw new Error("Failed to generate quiz questions");
+  if (!Array.isArray(data) || data.length !== 10) {
+    throw new Error("Invalid quiz format");
   }
+
+  return data;
 }
 
-export async function saveQuizResult(questions, answers, score) {
-  const { userId } = await auth();
-  if (!userId) throw new Error("Unauthorized");
+/* -------------------- SAVE RESULT -------------------- */
+export async function saveQuizResult(formData) {
+  const clerkUser = await currentUser();
+  if (!clerkUser) throw new Error("Unauthorized");
 
-  const user = await db.user.findUnique({
-    where: { clerkUserId: userId },
+  // ✅ Ensure Prisma user exists
+  let prismaUser = await db.user.findUnique({
+    where: { clerkUserId: clerkUser.id },
   });
 
-  if (!user) throw new Error("User not found");
+  if (!prismaUser) {
+    prismaUser = await db.user.create({
+      data: {
+        clerkUserId: clerkUser.id,
+        email: clerkUser.emailAddresses[0].emailAddress,
+        name: clerkUser.fullName,
+        imageUrl: clerkUser.imageUrl,
+        skills: [],
+      },
+    });
+  }
 
-  const questionResults = questions.map((q, index) => ({
+  const quiz = JSON.parse(formData.get("quiz"));
+  const answers = JSON.parse(formData.get("answers"));
+  const score = Number(formData.get("score"));
+
+  const questions = quiz.map((q, i) => ({
     question: q.question,
-    answer: q.correctAnswer,
-    userAnswer: answers[index],
-    isCorrect: q.correctAnswer === answers[index],
+    correctAnswer: q.options[q.correctOptionIndex],
+    userAnswer:
+      answers[i] !== null && answers[i] !== undefined
+        ? q.options[answers[i]]
+        : null,
+    isCorrect: answers[i] === q.correctOptionIndex,
     explanation: q.explanation,
   }));
 
-  // Get wrong answers
-  const wrongAnswers = questionResults.filter((q) => !q.isCorrect);
-
-  // Only generate improvement tips if there are wrong answers
-  let improvementTip = null;
-  if (wrongAnswers.length > 0) {
-    const wrongQuestionsText = wrongAnswers
-      .map(
-        (q) =>
-          `Question: "${q.question}"\nCorrect Answer: "${q.answer}"\nUser Answer: "${q.userAnswer}"`
-      )
-      .join("\n\n");
-
-    const improvementPrompt = `
-      The user got the following ${user.industry} technical interview questions wrong:
-
-      ${wrongQuestionsText}
-
-      Based on these mistakes, provide a concise, specific improvement tip.
-      Focus on the knowledge gaps revealed by these wrong answers.
-      Keep the response under 2 sentences and make it encouraging.
-      Don't explicitly mention the mistakes, instead focus on what to learn/practice.
-    `;
-
-    try {
-      const tipResult = await model.generateContent(improvementPrompt);
-
-      improvementTip = tipResult.response.text().trim();
-      console.log(improvementTip);
-    } catch (error) {
-      console.error("Error generating improvement tip:", error);
-      // Continue without improvement tip if generation fails
-    }
-  }
-
-  try {
-    const assessment = await db.assessment.create({
-      data: {
-        userId: user.id,
-        quizScore: score,
-        questions: questionResults,
-        category: "Technical",
-        improvementTip,
-      },
-    });
-
-    return assessment;
-  } catch (error) {
-    console.error("Error saving quiz result:", error);
-    throw new Error("Failed to save quiz result");
-  }
-}
-
-export async function getAssessments() {
-  const { userId } = await auth();
-  if (!userId) throw new Error("Unauthorized");
-
-  const user = await db.user.findUnique({
-    where: { clerkUserId: userId },
+  const assessment = await db.assessment.create({
+    data: {
+      userId: prismaUser.id, // ✅ FIXED
+      quizScore: score,
+      category: "Technical",
+      questions,
+      improvementTip:
+        score < 60
+          ? "Focus on fundamentals and practice role-specific concepts."
+          : "Excellent performance! Try advanced mock interviews.",
+    },
   });
 
-  if (!user) throw new Error("User not found");
+  revalidatePath("/interview");
+  return assessment;
+}
 
-  try {
-    const assessments = await db.assessment.findMany({
-      where: {
-        userId: user.id,
-      },
-      orderBy: {
-        createdAt: "asc",
-      },
-    });
+/* -------------------- FETCH HISTORY -------------------- */
+export async function getAssessments() {
+  const clerkUser = await currentUser();
+  if (!clerkUser) return [];
 
-    return assessments;
-  } catch (error) {
-    console.error("Error fetching assessments:", error);
-    throw new Error("Failed to fetch assessments");
-  }
+  const prismaUser = await db.user.findUnique({
+    where: { clerkUserId: clerkUser.id },
+  });
+
+  if (!prismaUser) return [];
+
+  return db.assessment.findMany({
+    where: { userId: prismaUser.id },
+    orderBy: { createdAt: "desc" },
+  });
 }
